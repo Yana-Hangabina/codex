@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use codex_terminal_detection::Multiplexer;
 use crossterm::Command;
 use crossterm::SynchronizedUpdate;
 use crossterm::event::DisableBracketedPaste;
@@ -39,6 +40,7 @@ use tokio_stream::Stream;
 pub use self::frame_requester::FrameRequester;
 use crate::custom_terminal;
 use crate::custom_terminal::Terminal as CustomTerminal;
+use crate::insert_history::HistoryInsertionMode;
 use crate::notifications::DesktopNotificationBackend;
 use crate::notifications::detect_backend;
 use crate::tui::event_stream::EventBroker;
@@ -231,6 +233,27 @@ fn set_panic_hook() {
     }));
 }
 
+fn should_use_synchronized_update(multiplexer: Option<Multiplexer>) -> bool {
+    // Zellij's pane rendering can glitch when synchronized updates (CSI ?2026 h/l)
+    // are used in inline mode. Keep sync updates for other terminals.
+    !matches!(multiplexer, Some(Multiplexer::Zellij {}))
+}
+
+fn should_use_viewport_expand_scroll_region(multiplexer: Option<Multiplexer>) -> bool {
+    // Older zellij versions lose/garble pane history for partial scroll regions
+    // that start at row 0. Avoid this path there and fall back to viewport
+    // clamping/repaint.
+    !matches!(multiplexer, Some(Multiplexer::Zellij {}))
+}
+
+fn history_insertion_mode(multiplexer: Option<Multiplexer>) -> HistoryInsertionMode {
+    if matches!(multiplexer, Some(Multiplexer::Zellij {})) {
+        HistoryInsertionMode::ZellijCompat
+    } else {
+        HistoryInsertionMode::ScrollRegions
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum TuiEvent {
     Key(KeyEvent),
@@ -255,6 +278,12 @@ pub struct Tui {
     notification_backend: Option<DesktopNotificationBackend>,
     // When false, enter_alt_screen() becomes a no-op (for Zellij scrollback support)
     alt_screen_enabled: bool,
+    // When false, draw() avoids CSI ?2026 synchronized-update sequences.
+    sync_updates_enabled: bool,
+    // When false, draw() avoids partial scroll-region up operations on viewport growth.
+    viewport_expand_scroll_region_enabled: bool,
+    // Selects transcript insertion strategy by terminal compatibility.
+    history_insertion_mode: HistoryInsertionMode,
 }
 
 impl Tui {
@@ -283,7 +312,17 @@ impl Tui {
             enhanced_keys_supported,
             notification_backend: Some(detect_backend(NotificationMethod::default())),
             alt_screen_enabled: true,
+            sync_updates_enabled: true,
+            viewport_expand_scroll_region_enabled: true,
+            history_insertion_mode: HistoryInsertionMode::ScrollRegions,
         }
+    }
+
+    pub(crate) fn set_multiplexer_compatibility(&mut self, multiplexer: Option<Multiplexer>) {
+        self.sync_updates_enabled = should_use_synchronized_update(multiplexer.clone());
+        self.viewport_expand_scroll_region_enabled =
+            should_use_viewport_expand_scroll_region(multiplexer.clone());
+        self.history_insertion_mode = history_insertion_mode(multiplexer);
     }
 
     /// Set whether alternate screen is enabled. When false, enter_alt_screen() becomes a no-op.
@@ -465,7 +504,7 @@ impl Tui {
         // the synchronized update, to avoid racing with the event reader.
         let mut pending_viewport_area = self.pending_viewport_area()?;
 
-        stdout().sync_update(|_| {
+        let draw_once = || -> Result<()> {
             #[cfg(unix)]
             if let Some(prepared) = prepared_resume.take() {
                 prepared.apply(&mut self.terminal)?;
@@ -484,21 +523,26 @@ impl Tui {
             area.width = size.width;
             // If the viewport has expanded, scroll everything else up to make room.
             if area.bottom() > size.height {
-                terminal
-                    .backend_mut()
-                    .scroll_region_up(0..area.top(), area.bottom() - size.height)?;
+                if self.viewport_expand_scroll_region_enabled {
+                    terminal
+                        .backend_mut()
+                        .scroll_region_up(0..area.top(), area.bottom() - size.height)?;
+                }
                 area.y = size.height - area.height;
             }
             if area != terminal.viewport_area {
-                // TODO(nornagon): probably this could be collapsed with the clear + set_viewport_area above.
-                terminal.clear()?;
+                // Switch viewport first so clear() only wipes the active viewport. Clearing before
+                // moving can erase transcript rows that should remain visible above the new
+                // viewport when the bottom pane shrinks (e.g. closing slash popups).
                 terminal.set_viewport_area(area);
+                terminal.clear()?;
             }
 
             if !self.pending_history_lines.is_empty() {
-                crate::insert_history::insert_history_lines(
+                crate::insert_history::insert_history_lines_with_mode(
                     terminal,
                     self.pending_history_lines.clone(),
+                    self.history_insertion_mode,
                 )?;
                 self.pending_history_lines.clear();
             }
@@ -519,7 +563,15 @@ impl Tui {
             terminal.draw(|frame| {
                 draw_fn(frame);
             })
-        })?
+        };
+
+        if self.sync_updates_enabled {
+            stdout().sync_update(|_| draw_once())??;
+        } else {
+            draw_once()?;
+        }
+
+        Ok(())
     }
 
     fn pending_viewport_area(&mut self) -> Result<Option<Rect>> {
@@ -542,5 +594,60 @@ impl Tui {
             }
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zellij_disables_synchronized_update() {
+        assert!(!should_use_synchronized_update(Some(
+            Multiplexer::Zellij {}
+        )));
+    }
+
+    #[test]
+    fn non_zellij_keeps_synchronized_update() {
+        assert!(should_use_synchronized_update(None));
+        assert!(should_use_synchronized_update(Some(Multiplexer::Tmux {
+            version: None,
+        })));
+    }
+
+    #[test]
+    fn zellij_disables_viewport_expand_scroll_region() {
+        assert!(!should_use_viewport_expand_scroll_region(Some(
+            Multiplexer::Zellij {}
+        )));
+    }
+
+    #[test]
+    fn non_zellij_keeps_viewport_expand_scroll_region() {
+        assert!(should_use_viewport_expand_scroll_region(None));
+        assert!(should_use_viewport_expand_scroll_region(Some(
+            Multiplexer::Tmux { version: None }
+        )));
+    }
+
+    #[test]
+    fn zellij_uses_zellij_compat_history_mode() {
+        assert_eq!(
+            history_insertion_mode(Some(Multiplexer::Zellij {})),
+            HistoryInsertionMode::ZellijCompat
+        );
+    }
+
+    #[test]
+    fn non_zellij_uses_scroll_regions_history_mode() {
+        assert_eq!(
+            history_insertion_mode(None),
+            HistoryInsertionMode::ScrollRegions
+        );
+        assert_eq!(
+            history_insertion_mode(Some(Multiplexer::Tmux { version: None })),
+            HistoryInsertionMode::ScrollRegions
+        );
     }
 }
